@@ -10,6 +10,13 @@ brand.md
 candidates.json
 drafts/
 sbor.log
-чекпойнты/
+bot.log
+рост.log
+черновик-авто.log
+статистика.json
+последний-сбор.txt
+архив-тем.json
+*.lock
 __pycache__/
 *.pyc
+.DS_Store

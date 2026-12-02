@@ -49,7 +49,7 @@ ARCHIVE = DRAFTS / "archive"
 IDEA = DRAFTS / "idea.json"
 POST = DRAFTS / "post.md"
 POST_VK = DRAFTS / "post_vk.txt"
-ANIMATION = DRAFTS / "animation.gif"
+KARTINKA = DRAFTS / "kartinka.jpg"
 APPROVED = DRAFTS / "approved_idea.json"
 АРХИВ_ТЕМ = ROOT / "архив-тем.json"
 ВЫБОР_ТЕМ = DRAFTS / "темы-на-выбор.json"
@@ -170,6 +170,26 @@ def запуск_черновика() -> None:
          "как понять", "study")
 
 
+def чистый_саммари(text: str, title: str = "") -> str:
+    """RSS-выжимка → читаемая суть для темы без ручных полей.
+
+    Сборщик кладёт в архив только title и summary: полей «суть»
+    и «почему_спорно» у новых тем нет (жалоба Михаила 06.11.2026:
+    «одна огрынутая строка — оценить ничего нельзя»). RSS-выжимки
+    начинаются с эха заголовка и кончаются «Читать дальше →» —
+    это вычищаем."""
+    s = " ".join((text or "").split())
+    s = s.replace("Читать дальше →", "").replace("Читать дальше", "")
+    s = s.strip()
+    if title:
+        зерно = " ".join(title.split())[:30]
+        if s[:30] == зерно:
+            s = s[len(" ".join(title.split())):]
+            # хвост вопросительного знака эха: «RTL? Узнаем…» → «Узнаем…»
+            s = s.lstrip(" .:,;?!—–").strip() or s.strip()
+    return s
+
+
 def оценка_темы(text: str) -> int:
     """Грубая оценка по рубрике: спорность×2 + эмоция + популяризация."""
     спорно = min(2, sum(1 for к in СПОРНО if к in text))
@@ -178,16 +198,61 @@ def оценка_темы(text: str) -> int:
     return 2 * спорно + эмоция + понятно
 
 
+# Тема, показанная Михаилу на выбор, возвращается в ротацию
+# не раньше, чем через столько дней (иначе бот ходит по кругу одними
+# и теми же темами — жалоба Михаила 03.11.2026).
+ПОРОГ_ПОВТОРА_ДНЕЙ = 21
+
+
+def _дней_назад(дата: str) -> int | None:
+    """Сколько полных дней прошло с даты «ГГГГ-ММ-ДД»; None — даты нет."""
+    try:
+        return (datetime.now() - datetime.strptime(дата, "%Y-%m-%d")).days
+    except ValueError:
+        return None
+
+
+def предлагалась_недавно(row: dict) -> bool:
+    """True — тему уже показывали на выбор (см. ПОРОГ_ПОВТОРА_ДНЕЙ)."""
+    дни = _дней_назад(row.get("предлагалось", ""))
+    return дни is not None and дни <= ПОРОГ_ПОВТОРА_ДНЕЙ
+
+
+def свежесть(row: dict) -> int:
+    """Бонус свежести: недавно добавленные темы чуть выше старых.
+
+    Раньше старые темы со словами «штраф/запрет» набирали тот же
+    балл, что и новинки, и выигрывали у них каждый раз."""
+    дни = _дней_назад(row.get("дата_добавления", ""))
+    if дни is None:
+        return 0
+    if дни <= 7:
+        return 2
+    if дни <= 21:
+        return 1
+    return 0
+
+
 def темы_для_выбора(n: int = 3) -> list[dict]:
-    """Лучшие темы со статусом «в архиве», отсортированные по рубрике."""
+    """Лучшие темы со статусом «в архиве», отсортированные по рубрике.
+
+    Недавно показанные темы исключаются из выбора (если хватает других);
+    свежим темам добавляется бонус при сортировке."""
     if not АРХИВ_ТЕМ.exists():
         return []
     with sbor.блокировка_архива():
         темы = sbor.load_archive()
-    свободные = [r for r in темы if r.get("статус") == "в архиве"]
+    # английские темы в выбор не предлагаем (замечание Михаила 06.11.2026)
+    свободные = [r for r in темы
+                 if r.get("статус") == "в архиве"
+                 and not sbor.не_русский(r)]
+    давно_не_показанные = [r for r in свободные
+                           if not предлагалась_недавно(r)]
+    if len(давно_не_показанные) >= n:
+        свободные = давно_не_показанные
     for r in свободные:
         r["оценка"] = оценка_темы(
-            (r["title"] + " " + r["summary"]).lower())
+            (r["title"] + " " + r["summary"]).lower()) + свежесть(r)
     свободные.sort(
         key=lambda r: (r["оценка"], r["дата_добавления"]), reverse=True)
     return свободные[:n]
@@ -210,21 +275,42 @@ def показать_темы(token: str, chat: str) -> bool:
         return False
     ВЫБОР_ТЕМ.write_text(
         json.dumps(темы, ensure_ascii=False), encoding="utf-8")
+    # отметить показ в архиве: эти темы (если их не выбрали) не вернутся
+    # в следующий выбор, пока не пройдёт ПОРОГ_ПОВТОРА_ДНЕЙ
+    сегодня = datetime.now().strftime("%Y-%m-%d")
+    показанные = {t["url"] for t in темы}
+    with sbor.блокировка_архива():
+        архив = sbor.load_archive()
+        для_записи = 0
+        for r in архив:
+            if r["url"] in показанные:
+                r["предлагалось"] = сегодня
+                для_записи += 1
+        if для_записи:
+            sbor._записать_архив(архив)
     строки = ["🧭 Темы на выбор (автоподбор по рубрике):"]
     for i, t in enumerate(темы, 1):
         строки.append(f"{i}. {t['title'][:120]}")
-        if t.get("суть"):
-            строки.append(t["суть"][:600])
+        # фолбэк: у свежих тем «сути» нет — собираем из RSS-выжимки,
+        # чтобы тему можно было оценить без выбора вслепую
+        суть = t.get("суть") or чистый_саммари(t.get("summary") or "",
+                                               t["title"])
+        if суть:
+            строки.append("Суть: " + суть[:600])
         if t.get("почему_спорно"):
             строки.append("Чем спорно: " + t["почему_спорно"][:300])
+        строки.append(f"Авто-оценка: {t.get('оценка', '?')} баллов")
         строки.append("")
     api(token, "sendMessage", {
         "chat_id": chat,
         "text": "\n".join(строки),
-        "reply_markup": kb([[
-            {"text": f"Беру {i}", "callback_data": f"тема_{i - 1}"}
-            for i in range(1, len(темы) + 1)
-        ]]),
+        "reply_markup": kb([
+            [{"text": f"Беру {i}", "callback_data": f"тема_{i - 1}"}
+             for i in range(1, len(темы) + 1)],
+            # одна кнопка «всё мимо»: темы получают отказ, бот сразу
+            # показывает следующую тройку (просьба Михаила 03.11.2026)
+            [{"text": "👎 Не нравится всё", "callback_data": "тема_none"}],
+        ]),
     })
     return True
 
@@ -262,6 +348,42 @@ def выбрать_тему(token: str, chat: str, data: str) -> str:
     ВЫБОР_ТЕМ.unlink(missing_ok=True)
     send_next(token, chat)
     return "Карточка идеи выше — одобри кнопкой."
+
+
+def отклонить_темы(token: str, chat: str) -> str:
+    """Кнопка «Не нравится всё»: темы текущего списка получают отказ,
+    список удаляется — бот сразу показывает следующую тройку.
+
+    Правило отказов: один отказ — тема ждёт в архиве (не вернётся раньше,
+    чем через ПОРОГ_ПОВТОРА_ДНЕЙ); два отказа — выбывает из выбора совсем
+    (статус «отклонено Михаилом»)."""
+    if not ВЫБОР_ТЕМ.exists():
+        return "Список тем не найден — нажми /start."
+    темы = json.loads(ВЫБОР_ТЕМ.read_text(encoding="utf-8"))
+    показанные = {t["url"] for t in темы}
+    исключено = 0
+    if АРХИВ_ТЕМ.exists():
+        with sbor.блокировка_архива():
+            архив = sbor.load_archive()
+            for r in архив:
+                if r["url"] not in показанные:
+                    continue
+                r["отказов"] = int(r.get("отказов", 0)) + 1
+                # отказ = и показ в тот же день: тема выпадает из выбора
+                # минимум на ПОРОГ_ПОВТОРА_ДНЕЙ даже при одиночном отказе
+                r["предлагалось"] = datetime.now().strftime("%Y-%m-%d")
+                if r["отказов"] >= 2:
+                    r["статус"] = ("отклонено Михаилом (кнопка «не нравится "
+                                   "всё» " + datetime.now().strftime("%d.%m")
+                                   + ")")
+                    исключено += 1
+            sbor._записать_архив(архив)
+    ВЫБОР_ТЕМ.unlink(missing_ok=True)
+    if показать_темы(token, chat):
+        слова = " (2 из них выбыл по второму отказу)" if исключено else ""
+        return "👎 Эти пропускаю" + слова + ". Смотри другие темы выше."
+    return ("👎 Эти пропускаю. Других готовых тем в архиве пока нет — "
+            "придут со следующим сбором.")
 
 
 def idea_card_text(idea: dict) -> str:
@@ -415,6 +537,10 @@ def handle_callback(token: str, chat_id: str, data: str) -> str:
     if data.startswith("story"):
         return handle_story_button(token, chat_id, data)
 
+    if data == "тема_none":
+        # до проверки «тема_»: слово начинается с того же префикса
+        return отклонить_темы(token, chat_id)
+
     if data.startswith("тема_"):
         return выбрать_тему(token, chat_id, data)
 
@@ -454,10 +580,10 @@ def handle_callback(token: str, chat_id: str, data: str) -> str:
             # publish сам вычистит разметку
             text_vk = POST_VK.read_text(encoding="utf-8") \
                 if POST_VK.exists() else None
-            anim = ANIMATION if ANIMATION.exists() else None
+            картинка = KARTINKA if KARTINKA.exists() else None
             state: dict = {}
             reports = publish.publish(
-                text, text_vk, animation=anim, state=state,
+                text, text_vk, media=картинка, state=state,
                 only_vk=bool(prior.get("tg")),
                 only_tg=bool(prior.get("vk")) and not prior.get("tg"))
             tg_needed = prior.get("tg_needed", "tg_text" in state)
@@ -471,10 +597,10 @@ def handle_callback(token: str, chat_id: str, data: str) -> str:
             # архивируем только то, что реально ушло, — повтор не задвоит
             if tg_done:
                 archive(POST, "post-опубликован")
-            if anim is not None and (state.get("tg_anim", False)
-                                     or state.get("tg_text", False)):
-                # анимация ушла (или ТГ-текст закрыл вопрос) — из drafts долой
-                archive(anim, "post-анимация")
+            if картинка is not None and (state.get("tg_media", False)
+                                          or state.get("tg_text", False)):
+                # картинка ушла (или ТГ-текст закрыл вопрос) — из drafts долой
+                archive(картинка, "post-картинка")
             if (vk_done or not vk_needed) and POST_VK.exists():
                 archive(POST_VK, "post-vk-опубликован")
             if vk_needed and not vk_done and not POST_VK.exists() \
@@ -497,8 +623,8 @@ def handle_callback(token: str, chat_id: str, data: str) -> str:
             archive(POST, "post-на-переписывание")
             if POST_VK.exists():
                 archive(POST_VK, "post-vk-на-переписывание")
-            if ANIMATION.exists():
-                archive(ANIMATION, "post-анимация-на-переписывание")
+            if KARTINKA.exists():
+                archive(KARTINKA, "post-картинка-на-переписывание")
             (DRAFTS / "публикация-статус.json").unlink(missing_ok=True)
             запуск_черновика()
             return "✏️ Понял, черновик на переписывание. Прислаю новый."
@@ -554,7 +680,8 @@ def main() -> int:
                         })
                         continue
                     report = handle_callback(token, chat, cb.get("data", ""))
-                    api(token, "sendMessage", {"chat_id": chat, "text": report})
+                    api(token, "sendMessage",
+                        {"chat_id": chat, "text": report})
                 elif msg.get("text", ""):
                     chat = str(msg["chat"]["id"])
                     text = msg["text"].strip()
@@ -574,8 +701,9 @@ def main() -> int:
                             if (not story_sent and not темы_показаны
                                     and not IDEA.exists()
                                     and not POST.exists()
-                                    and (entry is None or sent and
-                                         sent.get("версия") == entry["версия"])):
+                                    and (entry is None or
+                                         (sent and sent.get("версия")
+                                          == entry["версия"]))):
                                 if APPROVED.exists():
                                     api(token, "sendMessage", {
                                         "chat_id": chat,
@@ -589,7 +717,8 @@ def main() -> int:
                                         "chat_id": chat,
                                         "text": ("Очередь пуста. Новая идея "
                                                  "появится после отбора тем "
-                                                 "(вторник и пятница) — сборщик "
+                                                 "(вторник и пятница) — "
+                                                 "сборщик "
                                                  "каждый день пополняет архив "
                                                  "тем."),
                                     })

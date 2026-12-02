@@ -127,16 +127,17 @@ def _upload_multipart(url: str, fields: dict, file_field: str,
         return json.loads(resp.read().decode())
 
 
-def send_animation_tg(chat_id: str, path: Path, caption: str = "") -> dict:
-    """GIF-анимация в Telegram-канал (sendAnimation)."""
+def send_photo_tg(chat_id: str, path: Path, caption: str = "") -> dict:
+    """Картинка в Telegram-канал (sendPhoto). GIF отменён 24.11.2026 —
+    одна картинка на публикацию (drafts/kartinka.jpg)."""
     token = load_env().get("BOT_TOKEN")
     if not token or token.startswith("УКАЖИ"):
         return {"ok": False, "error": "нет BOT_TOKEN в .env"}
     try:
         res = _upload_multipart(
-            f"https://api.telegram.org/bot{token}/sendAnimation",
+            f"https://api.telegram.org/bot{token}/sendPhoto",
             {"chat_id": chat_id, "caption": caption[:1000]},
-            "animation", path.name, path.read_bytes(),
+            "photo", path.name, path.read_bytes(),
         )
         if res.get("ok"):
             return {"ok": True}
@@ -146,35 +147,39 @@ def send_animation_tg(chat_id: str, path: Path, caption: str = "") -> dict:
         return {"ok": False, "error": f"Telegram: {e}"}
 
 
-def _vk_upload_gif(token: str, owner_id: str, path: Path) -> str | None:
-    """Загрузить GIF в ВК как документ. Возвращает 'doc{id}_{id}' или None.
+def _vk_upload_photo(token: str, owner_id: str, path: Path) -> str | None:
+    """Загрузить фото в ВК на стену. Возвращает 'photo{id}_{id}' или None.
     group_id передаётся только для группы ( минус перед owner_id): на
     личной странице он ломал загрузку (ревью 30.10.2026)."""
     try:
-        поля = {"access_token": token, "v": "5.199", "type": "doc"}
+        поля = {"access_token": token, "v": "5.199"}
         if owner_id.strip().startswith("-"):
             поля["group_id"] = owner_id.lstrip("-")
-        r = _post("https://api.vk.com/method/docs.getWallUploadServer", поля)
+        r = _post(
+            "https://api.vk.com/method/photos.getWallUploadServer", поля)
         url = (r.get("response") or {}).get("upload_url")
         if not url:
             return None
-        up = _upload_multipart(url, {}, "file", path.name, path.read_bytes())
-        save_doc = _post("https://api.vk.com/method/docs.save", {
-            "access_token": token, "v": "5.199",
-            "file": up.get("file", ""), "title": "post.gif",
-            "tags": "content_zavod",
+        up = _upload_multipart(url, {}, "photo", path.name, path.read_bytes())
+        save = _post("https://api.vk.com/method/photos.saveWallPhoto", {
+            **поля,
+            "photo": up.get("photo", ""),
+            "server": str(up.get("server", "")),
+            "hash": up.get("hash", ""),
         })
-        doc = (save_doc.get("response") or {}).get("doc") \
-            if isinstance(save_doc.get("response"), dict) else None
-        if doc and doc.get("owner_id") and doc.get("id"):
-            return f"doc{doc['owner_id']}_{doc['id']}"
+        resp = save.get("response")
+        first = resp[0] if isinstance(resp, list) and resp else None
+        if first and first.get("owner_id") and first.get("id"):
+            return f"photo{first['owner_id']}_{first['id']}"
         return None
     except Exception:
         return None
 
 
-def post_vk(owner_id: str, text: str, gif_path: Path | None = None) -> dict:
-    """Пост на стену ВК через wall.post, с GIF-вложением если получилось.
+def post_vk(owner_id: str, text: str,
+            photo_path: Path | None = None) -> dict:
+    """Пост на стену ВК через wall.post, с вложением-картинкой если
+    получилось.
 
     owner_id положительный — личная страница (from_group=0),
     отрицательный — группа (from_group=1). Знак решает всё."""
@@ -190,8 +195,8 @@ def post_vk(owner_id: str, text: str, gif_path: Path | None = None) -> dict:
         "message": text,
     }
     attachment = None
-    if gif_path is not None and gif_path.exists():
-        attachment = _vk_upload_gif(token, owner_id, gif_path)
+    if photo_path is not None and photo_path.exists():
+        attachment = _vk_upload_photo(token, owner_id, photo_path)
     if attachment:
         params["attachments"] = attachment
     res = _post("https://api.vk.com/method/wall.post", params, attempts=1)
@@ -245,16 +250,17 @@ def финал_проверка(text: str, сеть: str) -> str | None:
 
 
 def publish(text_tg: str | None, text_vk: str | None = None,
-            animation: Path | None = None, state: dict | None = None,
+            media: Path | None = None, state: dict | None = None,
             only_vk: bool = False, only_tg: bool = False) -> list[str]:
     """Публикует во все соцсети, включённые в config.json. Возвращает отчёт.
 
     В ВК уходит text_vk (адаптированная версия); если её нет —
     telegram-текст с вычищенной HTML-разметкой (вместо падения).
-    animation (GIF) — в Telegram уходит отдельным сообщением перед текстом,
-    в ВК — вложением к посту (не получилось — текст без вложения).
+    media (картинка drafts/kartinka.jpg) — в Telegram уходит отдельным
+    сообщением перед текстом, в ВК — вложением к посту (не получилось —
+    текст без вложения).
     state (словарь, заполняется здесь) — что реально ушло и что было
-    попыткой: "tg_text"/"tg_anim"/"vk" — True если доставлено, False
+    попыткой: "tg_text"/"tg_media"/"vk" — True если доставлено, False
     если попытка не удалась; ключа нет — сеть не включена или не слалась.
     only_vk / only_tg — повтор недоставленного: послать только одну сеть,
     если другая уже ушла (защита от дубликатов при повторе)."""
@@ -273,25 +279,25 @@ def publish(text_tg: str | None, text_vk: str | None = None,
             затвор = (финал_проверка(text_tg, "Telegram")
                       if text_tg is not None else None)
             if затвор:
-                # нарушающий финал не уходит целиком (и текст, и анимация)
+                # нарушающий финал не уходит целиком (и текст, и картинка)
                 reports.append(f"Telegram: НЕ вышло — {затвор}")
                 state["tg_text"] = False
             else:
-                anim_report = ""
-                if animation is not None and animation.exists():
-                    animation_result = send_animation_tg(chat_id, animation)
-                    state["tg_anim"] = animation_result["ok"]
-                    if animation_result["ok"]:
-                        anim_report = "с анимацией"
+                photo_report = ""
+                if media is not None and media.exists():
+                    media_result = send_photo_tg(chat_id, media)
+                    state["tg_media"] = media_result["ok"]
+                    if media_result["ok"]:
+                        photo_report = "с картинкой"
                     else:
-                        anim_report = (
-                            f" (анимация не ушла: "
-                            f"{animation_result['error']})")
+                        photo_report = (
+                            f" (картинка не ушла: "
+                            f"{media_result['error']})")
                 r = post_telegram(chat_id, text_tg)
                 state["tg_text"] = r["ok"]
                 if r["ok"]:
                     reports.append(
-                        f"Telegram: опубликовано {anim_report}".strip())
+                        f"Telegram: опубликовано {photo_report}".strip())
                 else:
                     reports.append(f"Telegram: НЕ вышло — {r['error']}")
 
@@ -309,12 +315,12 @@ def publish(text_tg: str | None, text_vk: str | None = None,
                 reports.append(f"VK: НЕ вышло — {затвор}")
                 state["vk"] = False
             else:
-                r = post_vk(owner_id, vk_text, gif_path=animation)
+                r = post_vk(owner_id, vk_text, photo_path=media)
                 state["vk"] = r["ok"]
                 if r["ok"]:
-                    reports.append("VK: опубликовано с анимацией"
+                    reports.append("VK: опубликовано с картинкой"
                                    if r.get("media") else
-                                   "VK: опубликовано (без анимации)")
+                                   "VK: опубликовано (без картинки)")
                 else:
                     reports.append(f"VK: НЕ вышло — {r['error']}")
     return reports
